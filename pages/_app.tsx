@@ -31,7 +31,7 @@ const zgTestnet = defineChain({
 
 const config = getDefaultConfig({
   appName: '0G Broker Starter Kit',
-  projectId: 'YOUR_PROJECT_ID',
+  projectId: '0x60c2BaC9Ca357f4f29f2FbFF67e3887e31864FC0',
   chains: [zgTestnet],
   ssr: true,
 });

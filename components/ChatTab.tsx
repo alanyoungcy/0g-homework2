@@ -20,6 +20,54 @@ export default function ChatTab({
   const [loading, setLoading] = useState(false);
   const [verifyingMessageId, setVerifyingMessageId] = useState<string | null>(null);
 
+  const parseErrorDetail = async (response: Response) => {
+    const contentType = response.headers.get("content-type") || "";
+    try {
+      if (contentType.includes("application/json")) {
+        const data = await response.json();
+        if (typeof data === "string") return data;
+        if (data?.error) {
+          if (typeof data.error === "string") return data.error;
+          if (data.error?.message) return data.error.message;
+        }
+        return JSON.stringify(data);
+      }
+      return await response.text();
+    } catch {
+      return null;
+    }
+  };
+
+  const getFriendlyErrorMessage = (message: string) => {
+    if (message.includes("missing revert data")) {
+      return "服务拒绝请求：请确认已在“服务”标签页完成验证，并确保账户余额充足。";
+    }
+    if (message.includes("insufficient balance")) {
+      return "账本可用余额不足，请在“账户”标签页充值并等待交易确认。";
+    }
+    return message;
+  };
+
+  const fetchLedgerBalance = async () => {
+    if (!broker) return null;
+    try {
+      console.log("[ChatTab] fetching ledger balance...");
+      const { ledgerInfo } = await broker.ledger.ledger.getLedgerWithDetail();
+      const toEth = (value: bigint | string | number) => {
+        const raw = typeof value === "bigint" ? value : BigInt(value);
+        return Number(raw) / 1e18;
+      };
+      const total = toEth(ledgerInfo?.[0] ?? BigInt(0));
+      const locked = toEth(ledgerInfo?.[1] ?? BigInt(0));
+      const available = Math.max(total - locked, 0);
+      console.log("[ChatTab] ledger balance", { total, locked, available, ledgerInfo });
+      return { total, locked, available };
+    } catch (err) {
+      console.error("[ChatTab] 获取账本失败:", err);
+      return null;
+    }
+  };
+
   // 重置消息历史
   useEffect(() => {
     if (selectedProvider) {
@@ -37,13 +85,57 @@ export default function ChatTab({
     setLoading(true);
 
     try {
+      const acknowledged = await broker.inference.userAcknowledged(
+        selectedProvider.address
+      );
+      if (!acknowledged) {
+        throw new Error("该服务尚未验证，请在“服务”标签页点击“验证服务”。");
+      }
+
       const metadata = await broker.inference.getServiceMetadata(selectedProvider.address);
+      console.log("[ChatTab] service metadata", metadata);
+      
+      // Check inference account balance instead of ledger
+      console.log("[ChatTab] checking inference account balance...");
+      const account = await broker.inference.getAccount(selectedProvider.address);
+      console.log("[ChatTab] inference account", account);
+      
+      // account[2] = used, account[3] = allocated
+      const used = BigInt(account[2]);
+      const allocated = BigInt(account[3]);
+      const availableBigInt = allocated - used;
+      const available = Number(availableBigInt) / 1e18;
+      
+      console.log("[ChatTab] inference balance", { 
+        used: used.toString(),
+        allocated: allocated.toString(),
+        available: availableBigInt.toString(),
+        availableA0GI: available
+      });
+      
+      if (available <= 0) {
+        throw new Error(
+          `推理账户余额不足 (当前 ${available.toFixed(4)} A0GI)。请在"服务"标签页为此服务充值。`
+        );
+      }
+
       const headers = await broker.inference.getRequestHeaders(
         selectedProvider.address,
         JSON.stringify([userMsg])
       );
+      
+      console.log("[ChatTab] request headers", headers);
+      console.log("[ChatTab] request body", {
+        messages: [userMsg],
+        model: metadata.model,
+        stream: false,
+      });
 
-      const response = await fetch(`${metadata.endpoint}/chat/completions`, {
+      // Use the proxy endpoint for CORS support
+      const requestUrl = `${metadata.endpoint}/chat/completions`;
+      console.log("[ChatTab] request URL", requestUrl);
+      
+      const response = await fetch(requestUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...headers },
         body: JSON.stringify({
@@ -53,25 +145,45 @@ export default function ChatTab({
         }),
       });
 
+      if (!response.ok) {
+        const detail = await parseErrorDetail(response);
+        console.error("[ChatTab] request failed", {
+          status: response.status,
+          statusText: response.statusText,
+          detail,
+          url: response.url,
+          headers: Object.fromEntries(response.headers.entries())
+        });
+        throw new Error(
+          `服务响应失败: ${response.status}${detail ? ` - ${detail}` : ""}`
+        );
+      }
+
       const result = await response.json();
+      const aiContent = result?.choices?.[0]?.message?.content?.trim();
+
+      if (!aiContent) {
+        throw new Error("服务未返回有效的消息内容");
+      }
+
       const aiMsg = {
         role: "assistant",
-        content: result.choices[0].message.content,
-        id: result.id,
+        content: aiContent,
+        id: result?.id,
         verified: false,
       };
       
       setMessages((prev) => [...prev, aiMsg]);
 
       // 处理验证和计费
-      if (result.id) {
+      if (result?.id) {
         setVerifyingMessageId(result.id);
         setMessage("正在验证响应...");
         
         try {
           await broker.inference.processResponse(
             selectedProvider.address,
-            aiMsg.content,
+            aiContent,
             result.id
           );
           
@@ -100,10 +212,16 @@ export default function ChatTab({
         }
       }
     } catch (err) {
-      setMessages((prev) => [...prev, { 
-        role: "assistant", 
-        content: "错误: " + (err instanceof Error ? err.message : String(err))
-      }]);
+      const messageText = err instanceof Error ? err.message : String(err);
+      const friendly = getFriendlyErrorMessage(messageText);
+      setMessage(friendly);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content: "错误: " + friendly,
+        },
+      ]);
     }
     setLoading(false);
   };
